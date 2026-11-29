@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """AWS Lambda that deletes S3 year/month partitions outside a rolling retention range."""
+import json
 import logging
 import os
 from datetime import datetime, timezone
@@ -115,6 +116,7 @@ def _delete_batch(bucket: str, batch: list[dict]) -> int:
         )
     return len(response.get("Deleted", []))
 
+
 def _delete_prefix(bucket: str, key_prefix: str) -> int:
     """Delete every object under an S3 prefix and return how many were removed."""
     deleted = 0
@@ -130,6 +132,7 @@ def _delete_prefix(bucket: str, key_prefix: str) -> int:
         deleted += _delete_batch(bucket, batch)
     return deleted
 
+
 def _parse_s3_uri(s3_uri: str) -> tuple[str, str]:
     """Parse an S3 URI and return its bucket and key prefix ending in a slash."""
     if not isinstance(s3_uri, str) or not s3_uri.startswith("s3://"):
@@ -139,6 +142,29 @@ def _parse_s3_uri(s3_uri: str) -> tuple[str, str]:
     if not bucket or not separator or not key:
         raise ValueError("S3 URI must include both a bucket and a key prefix")
     return bucket, key.rstrip("/") + "/"
+
+
+def _load_retention_config() -> list[dict]:
+    """Load the table configuration list from the configured S3 object."""
+    config_uri = os.environ.get("RETENTION_CONFIG_S3_URI")
+    if not config_uri or not config_uri.startswith("s3://"):
+        raise ValueError("RETENTION_CONFIG_S3_URI must be an s3:// URI")
+
+    bucket, separator, key = config_uri.removeprefix("s3://").partition("/")
+    if not bucket or not separator or not key:
+        raise ValueError("RETENTION_CONFIG_S3_URI must include a bucket and object key")
+
+    response = s3_client.get_object(Bucket=bucket, Key=key)
+    body = response["Body"]
+    try:
+        config = json.loads(body.read())
+    finally:
+        body.close()
+
+    if not isinstance(config, list):
+        raise ValueError("Retention config in S3 must be a list of table configs")
+    return config
+
 
 def apply_retention(
     s3_uri: str, retention_years: int, calendar_type: str = "calendar"
@@ -185,19 +211,10 @@ def apply_retention(
 
 
 def lambda_handler(event, context):
-    """Entry point that applies the retention policy to each S3 URI in the event."""
-    event = event or []
-    # Event must be a plain array, each entry fully self-contained:
-    # Example event structure:
-    # [
-    #   {"s3_uri": "s3://my-bucket/gold/audit_plan", "retention_years": 5, "calendar_type": "calendar"},
-    #   {"s3_uri": "s3://my-bucket/gold/claims", "retention_years": 3, "calendar_type": "fiscal"}
-    # ]
-    if not isinstance(event, list):
-        raise ValueError("EventBridge event must be a list of table configs")
-
+    """Apply retention using table configs stored in S3; the trigger event is ignored."""
+    tables = _load_retention_config()
     results = []
-    for table in event:
+    for table in tables:
         if not isinstance(table, dict):
             raise ValueError("Each table entry must be an object")
 

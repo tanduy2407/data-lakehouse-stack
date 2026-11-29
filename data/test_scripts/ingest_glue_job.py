@@ -227,6 +227,92 @@ class Ingestion:
 			watermark_value,
 		)
 		return filtered_query
+	
+	@staticmethod
+	def count_incremental_source_rows(
+		connector: MSSQLConnector,
+		spark_session,
+		query: str,
+		watermark_value: str | None,
+		watermark_column: str,
+	) -> int:
+		"""Return the number of source rows newer than the watermark."""
+		filtered_query = Ingestion._apply_watermark_filter(
+			query,
+			watermark_value,
+			watermark_column,
+		)
+		# Push the count down to database instead of loading rows into Spark
+		count_query = (
+			f"SELECT COUNT(*) AS row_count FROM ({filtered_query}) AS watermark_rows"
+		)
+		try:
+			row_count = connector.execute_query(spark_session, count_query).first()[
+				"row_count"
+			]
+		except Exception as error:
+			raise RuntimeError(f"Failed to count SQL Server rows: {error}") from error
+		logger.info(
+			"Source rows after watermark %s: %d",
+			watermark_value,
+			row_count,
+		)
+		return int(row_count)
+
+	@staticmethod
+	def sum_source_row_counts(
+		*row_counts: int,
+	) -> int:
+		"""Return the sum of one or more already-calculated source row counts."""
+		if not row_counts:
+			raise ValueError("At least one source row count is required")
+		total_rows = sum(row_counts)
+		logger.info("Total rows across %d sources: %d", len(row_counts), total_rows)
+		return total_rows
+
+	@staticmethod
+	def calculate_rows_per_poll(
+		pending_rows: int,
+		total_pending_rows: int,
+		batch_size: int,
+	) -> int:
+		"""Return a source's proportional share of the batch, rounded up."""
+		if total_pending_rows <= 0:
+			raise ValueError("total_pending_rows must be positive")
+		if pending_rows < 0 or pending_rows > total_pending_rows:
+			raise ValueError("pending_rows must be between zero and total_pending_rows")
+		if batch_size <= 0:
+			raise ValueError("batch_size must be positive")
+		return (
+			pending_rows * batch_size + total_pending_rows - 1
+		) // total_pending_rows
+	
+	@staticmethod
+	def _build_polling_query(
+		query: str,
+		watermark_value: str | None,
+		watermark_column: str,
+		rows_per_poll: int,
+	) -> str:
+		"""Return the first rows_per_poll rows after the watermark, ordered by it."""
+		if not isinstance(rows_per_poll, int) or rows_per_poll <= 0:
+			raise ValueError("rows_per_poll must be a positive integer")
+		filtered_query = Ingestion._apply_watermark_filter(
+			query,
+			watermark_value,
+			watermark_column,
+		)
+		# Wrap the query so TOP/ORDER BY apply to the filtered rows
+		polling_query = (
+			f"SELECT TOP ({rows_per_poll}) * FROM ({filtered_query}) AS polled_rows "
+			f"ORDER BY {watermark_column}"
+		)
+		logger.info(
+			"Polling up to %d rows ordered by %s",
+			rows_per_poll,
+			watermark_column,
+		)
+		return polling_query
 
 	@staticmethod
 	def read_source_data(
@@ -236,15 +322,24 @@ class Ingestion:
 		watermark_value: str | None,
 		watermark_column: str,
 		max_retries: int = 3,
+		rows_per_poll: int | None = None,
 	) -> DataFrame:
-		"""Apply the watermark and execute the source query."""
+		"""Apply the watermark, optionally limit rows per poll, and execute the query."""
 		if max_retries < 0:
 			raise ValueError("max_retries must be non-negative")
-		filtered_query = Ingestion._apply_watermark_filter(
-			query,
-			watermark_value,
-			watermark_column,
-		)
+		if rows_per_poll is None:
+			filtered_query = Ingestion._apply_watermark_filter(
+				query,
+				watermark_value,
+				watermark_column,
+			)
+		else:
+			filtered_query = Ingestion._build_polling_query(
+				query,
+				watermark_value,
+				watermark_column,
+				rows_per_poll,
+			)
 		for attempt in range(max_retries + 1):
 			try:
 				logger.info(
@@ -281,7 +376,7 @@ class Ingestion:
 				wait_time,
 			)
 			time.sleep(wait_time)
-			
+
 	@staticmethod
 	def add_partition_columns(
 		dataframe: DataFrame,
@@ -330,7 +425,6 @@ class Ingestion:
 	@staticmethod
 	def write_if_not_empty(
 		dataframe: DataFrame,
-		s3_client: S3Client,
 		target_uri: str,
 		mode: str,
 		partition_by: list[str],
@@ -341,7 +435,7 @@ class Ingestion:
 			logger.info("Source query returned no rows; nothing to write")
 			return
 
-		s3_client.write_partitioned_parquets(
+		S3Client.write_partitioned_parquets(
 			dataframe,
 			target_uri,
 			mode=mode,
