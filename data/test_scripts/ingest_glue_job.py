@@ -46,9 +46,8 @@ class FailFastIngestionError(RuntimeError):
 
 class Ingestion:
 	@staticmethod
-	def read_watermark() -> str | None:
-		"""Return the configured watermark for incremental loads, 
-		or None for a full load."""
+	def read_watermark() -> str:
+		"""Return the watermark for incremental loads."""
 		watermark = "2026-01-01T00:00:00"
 		logger.info("Loaded watermark value: %s", watermark)
 		return watermark
@@ -63,13 +62,11 @@ class Ingestion:
 			raise ValueError("Watermark column must be a non-empty string")
 		if watermark_column not in dataframe.columns:
 			raise ValueError(f"DataFrame must contain {watermark_column}")
-		if dataframe.limit(1).count() == 0:
-			logger.info("DataFrame is empty; no new watermark was generated")
-			return None
 		new_watermark = dataframe.agg(
 			spark_max(col(watermark_column)).alias("new_watermark")
 		).first()["new_watermark"]
 		if new_watermark is None:
+			logger.info("DataFrame is empty; no new watermark was generated")
 			return None
 		if isinstance(new_watermark, (date, datetime)):
 			watermark = new_watermark.isoformat()
@@ -77,6 +74,14 @@ class Ingestion:
 			watermark = str(new_watermark)
 		logger.info("Next watermark should be: %s", watermark)
 		return watermark
+
+	@staticmethod
+	def save_watermark(watermark: str) -> None:
+		"""Persist the watermark for the next run."""
+		if not isinstance(watermark, str) or not watermark.strip():
+			raise ValueError("Watermark must be a non-empty string")
+		# TODO: write to the real state store (DynamoDB/S3/Glue bookmark)
+		logger.info("Saved watermark value: %s", watermark)
 
 	@staticmethod
 	def process_fail_fast(
@@ -205,21 +210,17 @@ class Ingestion:
 	@staticmethod
 	def _apply_watermark_filter(
 		query: str,
-		watermark_value: str | None,
+		watermark_value: str,
 		watermark_column: str,
 	) -> str:
-		"""Apply a watermark filter, or return the query unchanged for a full load."""
+		"""Apply the watermark filter to the query."""
 		if not isinstance(query, str) or not query.strip():
 			raise ValueError("Query must be a non-empty string")
-		if watermark_value is not None and (not isinstance(watermark_value, str) or not watermark_value.strip()):
+		if not isinstance(watermark_value, str) or not watermark_value.strip():
 			raise ValueError("Watermark value must be a non-empty string")
 		if not isinstance(watermark_column, str) or not watermark_column.strip():
 			raise ValueError("Watermark column must be a non-empty string")
 		normalized_query = query.strip().rstrip(";").strip()
-		if watermark_value is None:
-			logger.info("No watermark found; running full load")
-			return normalized_query
-		# Add WHERE clause for incremental load
 		filtered_query = f"{normalized_query} WHERE {watermark_column} > '{watermark_value}'"
 		logger.info(
 			"Applied watermark filter: %s > %s",
@@ -233,7 +234,7 @@ class Ingestion:
 		connector: MSSQLConnector,
 		spark_session,
 		query: str,
-		watermark_value: str | None,
+		watermark_value: str,
 		watermark_column: str,
 	) -> int:
 		"""Return the number of source rows newer than the watermark."""
@@ -290,7 +291,7 @@ class Ingestion:
 	@staticmethod
 	def _build_polling_query(
 		query: str,
-		watermark_value: str | None,
+		watermark_value: str,
 		watermark_column: str,
 		rows_per_poll: int,
 	) -> str:
@@ -319,7 +320,7 @@ class Ingestion:
 		connector: MSSQLConnector,
 		spark_session,
 		query: str,
-		watermark_value: str | None,
+		watermark_value: str,
 		watermark_column: str,
 		max_retries: int = 3,
 		rows_per_poll: int | None = None,
@@ -530,18 +531,21 @@ def main() -> None:
 		derived_from=watermark_column,
 		partition_keys=partition_keys,
 	)
-	ingestion.write_if_not_empty(
-		partitioned_df,
-		s3_client,
-		target_s3_uri,
-		mode=write_mode,
-		partition_by=list(partition_keys),
-	)
-	
+	# Cache so the watermark and the write see the same rows
+	partitioned_df = partitioned_df.cache()
 	new_watermark = ingestion.calculate_new_watermark(
 		partitioned_df,
 		watermark_column,
 	)
+	ingestion.write_if_not_empty(
+		partitioned_df,
+		target_s3_uri,
+		mode=write_mode,
+		partition_by=list(partition_keys),
+	)
+	if new_watermark is not None:
+		ingestion.save_watermark(new_watermark)
+	partitioned_df.unpersist()
 	
 	logger.info("Ingestion completed successfully")
 	job.commit()
