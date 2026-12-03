@@ -295,7 +295,7 @@ class Ingestion:
 		watermark_column: str,
 		rows_per_poll: int,
 	) -> str:
-		"""Return the first rows_per_poll rows after the watermark, ordered by it."""
+		"""Return a watermark-ordered poll, including ties at the batch boundary."""
 		if not isinstance(rows_per_poll, int) or rows_per_poll <= 0:
 			raise ValueError("rows_per_poll must be a positive integer")
 		filtered_query = Ingestion._apply_watermark_filter(
@@ -305,11 +305,12 @@ class Ingestion:
 		)
 		# Wrap the query so TOP/ORDER BY apply to the filtered rows
 		polling_query = (
-			f"SELECT TOP ({rows_per_poll}) * FROM ({filtered_query}) AS polled_rows "
+			f"SELECT TOP ({rows_per_poll}) WITH TIES * "
+			f"FROM ({filtered_query}) AS polled_rows "
 			f"ORDER BY {watermark_column}"
 		)
 		logger.info(
-			"Polling up to %d rows ordered by %s",
+			"Polling %d rows plus boundary ties ordered by %s",
 			rows_per_poll,
 			watermark_column,
 		)
@@ -463,13 +464,26 @@ class Ingestion:
 
 
 def main() -> None:
-	"""Validate and ingest a JDBC query into partitioned Parquet on S3."""
+	"""Poll AP and CPAR proportionally, validate, and write each view to S3."""
 	args = getResolvedOptions(sys.argv, ["JOB_NAME"])
-	target_s3_uri = 's3://your-bucket/your-prefix'
-	error_s3_uri = 's3://your-bucket/error-prefix'
 	write_mode = 'append'
 	project_name = 'your-bucket'
-	table_name = 'events_view'
+	batch_size = 1000
+	partition_keys = ("year", "month")
+	source_settings = {
+		"ap": {
+			"schema_name": "dbo",
+			"watermark_column": "event_timestamp",
+			"target_s3_uri": "s3://aerospace/ap/bronze",
+			"error_s3_uri": "s3://aerospace/ap/quarantine/stage=ingest/",
+		},
+		"cpar": {
+			"schema_name": "dbo",
+			"watermark_column": "event_timestamp",
+			"target_s3_uri": "s3://aerospace/cpar/bronze",
+			"error_s3_uri": "s3://aerospace/cpar/quarantine/stage=ingest/",
+		},
+	}
 
 	glue_context = GlueContext(SparkContext.getOrCreate())
 	job = Job(glue_context)
@@ -477,15 +491,11 @@ def main() -> None:
 
 	ingestion = Ingestion()
 	s3_client = S3Client()
-	watermark_value = ingestion.read_watermark()
 
-	schema_registry = SchemaRegistry(project_name, table_name)
 	host = 'host'
 	database_name = 'database'
 	user = 'user'
 	password = 'password'
-	schema_name = 'dbo'
-	watermark_column = 'event_timestamp'
 	
 	mssql_connector = MSSQLConnector(
 		host=host,
@@ -494,58 +504,80 @@ def main() -> None:
 		password=password,
 	)
 	
-	base_query = f'SELECT * FROM {schema_name}.{table_name}'
-	source_df = ingestion.read_source_data(
-		mssql_connector,
-		glue_context.spark_session,
-		base_query,
-		watermark_value,
-		watermark_column,
-	)
-	
-	# Validate schema matches contract
-	validation_rules = schema_registry.get_validation_rules()
-	ingestion.process_fail_fast(
-		source_df,
-		schema_registry,
-	)
-	validated_df = ingestion.validate_data(source_df, validation_rules)
-	rejected_df = ingestion.filter_invalid_records(validated_df)
-	source_df = ingestion.filter_valid_records(validated_df)
-	rejected_count = ingestion.write_rejected_records(
-		rejected_df,
-		s3_client,
-		error_s3_uri,
-	)
-	logger.info("Validation rejected %d rows", rejected_count)
+	source_polls = []
+	for table_name, settings in source_settings.items():
+		base_query = f"SELECT * FROM {settings['schema_name']}.{table_name}"
+		watermark_value = ingestion.read_watermark()
+		pending_rows = ingestion.count_incremental_source_rows(
+			mssql_connector,
+			glue_context.spark_session,
+			base_query,
+			watermark_value,
+			settings["watermark_column"],
+		)
+		logger.info("View %s has %d pending rows", table_name, pending_rows)
+		if pending_rows <= 0:
+			logger.info("Skipping %s: no pending rows", table_name)
+			continue
+		source_polls.append((table_name, settings, base_query, watermark_value, pending_rows))
 
-	source_df = ingestion.add_metadata_columns(
-		source_df,
-		source_system="mssql",
-	)
+	if not source_polls:
+		logger.info("No pending rows in any view; nothing to process")
+		job.commit()
+		return
 
-	# Add partition columns
-	partition_keys = ("year", "month")
-	partitioned_df = ingestion.add_partition_columns(
-		source_df,
-		derived_from=watermark_column,
-		partition_keys=partition_keys,
+	total_pending_rows = ingestion.sum_source_row_counts(
+		*(poll[4] for poll in source_polls)
 	)
-	# Cache so the watermark and the write see the same rows
-	partitioned_df = partitioned_df.cache()
-	new_watermark = ingestion.calculate_new_watermark(
-		partitioned_df,
-		watermark_column,
-	)
-	ingestion.write_if_not_empty(
-		partitioned_df,
-		target_s3_uri,
-		mode=write_mode,
-		partition_by=list(partition_keys),
-	)
-	if new_watermark is not None:
-		ingestion.save_watermark(new_watermark)
-	partitioned_df.unpersist()
+	for table_name, settings, base_query, watermark_value, pending_rows in source_polls:
+		rows_per_poll = ingestion.calculate_rows_per_poll(
+			pending_rows, total_pending_rows, batch_size
+		)
+		logger.info("View %s allocated %d rows plus boundary ties", table_name, rows_per_poll)
+		watermark_column = settings["watermark_column"]
+		schema_registry = SchemaRegistry(project_name, table_name)
+		source_df = ingestion.read_source_data(
+			mssql_connector,
+			glue_context.spark_session,
+			base_query,
+			watermark_value,
+			watermark_column,
+			rows_per_poll=rows_per_poll,
+		).cache()
+		try:
+			ingestion.process_fail_fast(source_df, schema_registry)
+			validated_df = ingestion.validate_data(
+				source_df, schema_registry.get_validation_rules()
+			).cache()
+			try:
+				rejected_df = ingestion.filter_invalid_records(validated_df)
+				valid_df = ingestion.filter_valid_records(validated_df)
+				rejected_count = ingestion.write_rejected_records(
+					rejected_df,
+					s3_client,
+					settings["error_s3_uri"],
+				)
+				logger.info("View %s rejected %d rows", table_name, rejected_count)
+				valid_df = ingestion.add_metadata_columns(valid_df, source_system="mssql")
+				partitioned_df = ingestion.add_partition_columns(
+					valid_df,
+					derived_from=watermark_column,
+					partition_keys=partition_keys,
+				)
+				ingestion.write_if_not_empty(
+					partitioned_df,
+					settings["target_s3_uri"],
+					mode=write_mode,
+					partition_by=list(partition_keys),
+				)
+				new_watermark = ingestion.calculate_new_watermark(source_df, watermark_column)
+				if new_watermark is not None:
+					logger.info("View %s completed through %s", table_name, new_watermark)
+					ingestion.save_watermark(new_watermark)
+			finally:
+				validated_df.unpersist()
+		finally:
+			source_df.unpersist()
 	
 	logger.info("Ingestion completed successfully")
 	job.commit()
