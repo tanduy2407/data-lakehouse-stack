@@ -3,6 +3,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 
 from pyspark.sql import DataFrame
 from fastavro import parse_schema
@@ -298,11 +299,12 @@ class SchemaRegistry:
 		)
 		return definition
 
-	def register_schema(
+	def write_schema(
 		self,
 		dataframe: DataFrame,
+		output_path: str | Path,
 	) -> dict | None:
-		"""Build the next Avro schema definition for review, without uploading it."""
+		"""Write the next Avro schema definition to output_path for review."""
 		try:
 			avro_schema = self._spark_dataframe_to_avro_schema(
 				dataframe
@@ -312,8 +314,14 @@ class SchemaRegistry:
 				logger.info("Schema unchanged; no review definition generated")
 				return None
 			version = avro_schema["version"]
-			logger.info("Generated schema version %d for review; not uploaded", version)
+			output_path = Path(output_path)
+			output_path.parent.mkdir(parents=True, exist_ok=True)
+			output_path.write_text(
+				json.dumps(avro_schema, indent=2) + "\n",
+				encoding="utf-8",
+			)
+			logger.info("Wrote schema version %d for review to %s", version, output_path)
 			return avro_schema
 		except Exception as e:
-			logger.error("Failed to register schema: %s", str(e))
+			logger.error("Failed to write schema for review: %s", str(e))
 			raise
