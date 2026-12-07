@@ -467,18 +467,23 @@ def main() -> None:
 	"""Poll AP and CPAR proportionally, validate, and write each view to S3."""
 	args = getResolvedOptions(sys.argv, ["JOB_NAME"])
 	write_mode = 'append'
-	project_name = 'your-bucket'
 	batch_size = 1000
 	partition_keys = ("year", "month")
 	source_settings = {
 		"ap": {
 			"schema_name": "dbo",
+			"schema_uri": "s3://schema-registry/your-bucket/ap/v1.avsc",
+			"namespace": "your-bucket",
+			"dataset": "ap",
 			"watermark_column": "event_timestamp",
 			"target_s3_uri": "s3://aerospace/ap/bronze",
 			"error_s3_uri": "s3://aerospace/ap/quarantine/stage=ingest/",
 		},
 		"cpar": {
 			"schema_name": "dbo",
+			"schema_uri": "s3://schema-registry/your-bucket/cpar/v1.avsc",
+			"namespace": "your-bucket",
+			"dataset": "cpar",
 			"watermark_column": "event_timestamp",
 			"target_s3_uri": "s3://aerospace/cpar/bronze",
 			"error_s3_uri": "s3://aerospace/cpar/quarantine/stage=ingest/",
@@ -535,7 +540,11 @@ def main() -> None:
 		)
 		logger.info("View %s allocated %d rows plus boundary ties", table_name, rows_per_poll)
 		watermark_column = settings["watermark_column"]
-		schema_registry = SchemaRegistry(project_name, table_name)
+		schema_registry = SchemaRegistry(
+			settings["schema_uri"],
+			settings["namespace"],
+			settings["dataset"],
+		)
 		source_df = ingestion.read_source_data(
 			mssql_connector,
 			glue_context.spark_session,

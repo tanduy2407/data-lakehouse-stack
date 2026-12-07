@@ -13,37 +13,22 @@ logger = logging.getLogger(__name__)
 
 class SchemaRegistry:
 	"""Manage Avro schema definitions stored in S3."""
-	def __init__(self, project: str, dataset: str, bucket = "schema-registry"):
-		self.project = project
-		self.dataset = dataset
+	def __init__(self, schema_uri: str, namespace: str, dataset: str):
 		self.s3_client = S3Client()
-		self.schema_prefix = f"s3://{bucket}/{self.project}/{self.dataset}"
+		self.schema_uri = schema_uri
+		self.namespace = namespace
+		self.dataset = dataset
+		self.schema_version = self._schema_version_from_uri(schema_uri)
 		self.columns = self._load_avro_definition()
 
-	def _get_latest_avro_file(self) -> tuple[str, int]:
-		"""Return the latest schema URI and its numeric filename version."""
-		versioned_schemas = []
-		schema_files = self.s3_client.read_files(
-			self.schema_prefix,
-			extension=".avsc",
-		)
-		for schema_file in schema_files:
-			match = re.search(r"(?:^|/)v(\d+)\.avsc$", schema_file)
-			if match:
-				versioned_schemas.append((int(match.group(1)), schema_file))
-
-		if not versioned_schemas:
-			raise ValueError("No versioned Avro schemas found under the S3 schema path")
-
-		latest_version, latest_schema_uri = max(
-			versioned_schemas, key=lambda item: item[0]
-		)
-		logger.info(
-			"Selected latest schema: %s (version=%d)",
-			latest_schema_uri,
-			latest_version,
-		)
-		return latest_schema_uri, latest_version
+	@staticmethod
+	def _schema_version_from_uri(schema_uri: str) -> int:
+		"""Extract the version from a schema URI filename."""
+		filename = schema_uri.rstrip("/").rsplit("/", 1)[-1]
+		version_match = re.fullmatch(r"v(\d+)\.avsc", filename)
+		if not version_match:
+			raise ValueError("Schema filename must use v<version>.avsc format")
+		return int(version_match.group(1))
 
 	def _fields_to_columns(self, fields: list[dict]) -> list[dict]:
 		columns = []
@@ -61,7 +46,6 @@ class SchemaRegistry:
 	
 	def _load_avro_definition(self) -> list[dict]:
 		"""Load an Avro schema definition from S3."""
-		self.schema_uri, self.schema_version = self._get_latest_avro_file()
 		logger.info(
 			"Loading schema definition: %s (version=%d)",
 			self.schema_uri,
@@ -298,7 +282,7 @@ class SchemaRegistry:
 			dataframe._jdf.schema(),
 			False,
 			self.dataset,
-			self.project.lower(),
+			self.namespace.lower(),
 		)
 		definition = json.loads(avro_schema.toString())
 		definition["version"] = self.schema_version + 1
@@ -317,23 +301,19 @@ class SchemaRegistry:
 	def register_schema(
 		self,
 		dataframe: DataFrame,
-	):
-		"""Build and upload the next Avro schema version when fields changed."""
+	) -> dict | None:
+		"""Build the next Avro schema definition for review, without uploading it."""
 		try:
 			avro_schema = self._spark_dataframe_to_avro_schema(
 				dataframe
 			)
 			changes = avro_schema["changes"]
 			if not any(changes.values()):
-				logger.info("Schema unchanged; skipping registration")
-				return
+				logger.info("Schema unchanged; no review definition generated")
+				return None
 			version = avro_schema["version"]
-			schema_uri = self.s3_client.upload_json(
-				self.schema_prefix,
-				f"v{version}.avsc",
-				avro_schema,
-			)
-			logger.info("Registered schema version %d at %s", version, schema_uri)
+			logger.info("Generated schema version %d for review; not uploaded", version)
+			return avro_schema
 		except Exception as e:
 			logger.error("Failed to register schema: %s", str(e))
 			raise
